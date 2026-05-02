@@ -1,0 +1,288 @@
+项目开发文档：API Harmony Auditor – 多智能体契约-实现一致性审计系统
+1. 项目概述
+1.1 核心价值
+后端服务演进中，API 文档（OpenAPI/Swagger）、实现代码（路由/控制器）、单元测试三者常出现局部修改但全局不一致的问题。传统 Review 仅关注单次变更，没有任何机制能从全局维度诊断整个服务所有端点的契约-实现-测试一致性，导致集成失败、文档误导、测试空洞等债务持续累积。
+
+API Harmony Auditor 采用多智能体并行架构，自动扫描完整代码库，从契约完整性、实现合规性、测试覆盖一致性三个维度进行系统性健康诊断，并通过冲突仲裁输出带优先级的改进路线图。
+
+1.2 关键指标
+审计耗时：300 个端点的服务 ≤ 3 分钟
+
+并行加速比：相比串行提升 3x
+
+一致性检出率：≥ 90%（基于静态分析与语义匹配）
+
+输出报告：包含 Critical/Warning/Info 三级发现，附带仲裁推理链
+
+1.3 技术栈约束
+语言：Python 3.10+
+
+静态分析工具：
+
+OpenAPI 解析器：openapi-spec-validator + prance
+
+代码分析：ast (Python) / tree-sitter (多语言扩展)
+
+测试分析：pytest 覆盖率 hooks + 正则匹配
+
+并发模型：concurrent.futures.ProcessPoolExecutor（分析任务 CPU 密集）
+
+推理引擎：Anthropic Claude API（可替换 OpenAI）
+
+报告输出：Jinja2 + HTML/CSS + 嵌入 Mermaid 流程图
+
+2. 系统架构
+2.1 宏观拓扑
+text
+[CLI入口] → Orchestrator Agent
+                  ↓ 并行分发 (3 processes)
+    ┌─────────────┼─────────────┐
+    ↓             ↓             ↓
+Contract      Implementation    Test
+  Agent           Agent         Agent
+    ↓             ↓             ↓
+[OpenAPI     [AST解析器 +    [pytest
+解析器]      路由映射器]      覆盖率 + 断言提取]
+    └─────────────┴─────────────┘
+                  ↓
+        冲突仲裁模块 (LLM链式推理)
+                  ↓
+       报告生成器 (Jinja2 + 优先级排序)
+2.2 模块职责
+模块	职责	输入	输出
+Orchestrator	解析项目路径，识别 API 框架（FastAPI/Flask/Django/Spring），调度子 Agent 并行执行，汇总发现	项目根路径，框架类型（可选）	聚合的 Finding 列表
+Contract Agent	提取 OpenAPI 文件中的端点、参数、请求体、响应状态码，标记文档缺失或定义错误	openapi.yaml / swagger.json	list[Finding] (契约侧问题)
+Implementation Agent	从源代码提取实际路由定义、期望的参数/响应格式、中间件使用情况	项目源文件目录	list[Finding] (实现侧问题)
+Test Agent	扫描测试文件，提取每个端点的覆盖断言（状态码、响应结构、参数校验），识别未覆盖或错误断言	测试目录	list[Finding] (测试侧问题) + 覆盖率矩阵
+Conflict Resolver	识别三方不一致（如文档要求字段 X 但实现未提供，测试却断言 X 存在），调用 LLM 进行多轮链式推理，输出最终裁决	冲突的 Finding 三元组	裁决结果 + 推理步骤
+Report Generator	生成带严重等级分层、端点-问题映射表、改进路线图的 HTML	裁决后的 Finding + 一致性矩阵	audit_report.html
+3. 数据模型
+3.1 Endpoint（审计核心实体）
+python
+@dataclass
+class Endpoint:
+    method: str           # GET, POST, PUT, DELETE, ...
+    path: str             # /users/{id}
+    framework: str        # fastapi, flask, spring
+3.2 Finding（与原始系统类似）
+python
+@dataclass
+class Finding:
+    endpoint: Endpoint
+    agent_name: str                    # contract/implementation/test
+    severity: str                      # "Critical" / "Warning" / "Info"
+    title: str                         # "缺失必填参数 id"
+    description: str
+    suggestion: str
+    category: str                      # "MISSING_FIELD", "INCORRECT_STATUS", "UNCOVERED"
+    metadata: dict                     # 例如 { "documented_type": "integer", "actual_type": "string" }
+3.3 ConsistencyMatrix（多维一致性矩阵）
+python
+@dataclass
+class ConsistencyMatrix:
+    endpoint: Endpoint
+    contract_defined: bool
+    implemented: bool
+    tested: bool
+    mismatches: list[dict]             # [{ "aspect": "request_body", "contract": {...}, "impl": {...}, "test": [...] }]
+    score: float                       # 0..1，代表一致性程度
+3.3 Conflict（冲突记录）
+python
+@dataclass
+class Conflict:
+    findings: tuple[Finding, Finding, Finding]  # 通常契约/实现/测试各一条
+    conflict_type: str                 # "DOC_IMPL_MISMATCH", "IMPL_TEST_MISMATCH", "ALL_THREE_DIVERGE"
+    resolution: Optional[str]
+    reasoning_chain: list[str]         # ["Step1: 检查契约是否为官方要求...", "Step2: 测试断言是否强于实际..."]
+    final_action: str                  # "PREFER_IMPL", "PREFER_CONTRACT", "SUGGEST_DOC_UPDATE"
+4. 模块详细设计
+4.1 Orchestrator Agent
+职责：入口控制器，协调三个阶段
+
+端点发现：遍历实现 Agent 扫描到的所有路由，构建 Endpoint 列表作为审计基线。
+
+并行分析：向 Contract、Implementation、Test 三个 Agent 分发相同的 Endpoint 列表，要求各自返回 Finding（基于各自视角）。
+
+聚合与冲突检测：将三个来源的 Finding 按端点对齐，识别存在分歧的端点组，送入仲裁模块。
+
+伪核心流程（描述性，非代码）：
+
+接收 repo_path
+
+调用 Implementation Agent 获取实际端点集合 E（避免文档不完整导致遗漏）
+
+并行调用三个 Agent，每个 Agent 返回 List[Finding]
+
+构建字典 endpoint -> {contract: List[Finding], impl: List[Finding], test: List[Finding]}
+
+对于每个端点，如果三个来源的 Findings 存在互斥建议（例如契约要求 status=201，实现返回 200，测试断言 200），则触发 ConflictResolver
+
+最终将所有裁决后的 Finding 传递至报告生成器
+
+4.2 Contract Agent
+输入：OpenAPI 文件路径（从项目约定位置或用户指定）
+输出：List[Finding]
+
+分析规则：
+
+Critical：
+
+文档中定义了端点在实现中完全不存在（由 Orchestrator 后续综合判定，但本 Agent 可标记文档孤立端点）
+
+必填参数在文档中未定义 required 标记
+
+Warning：
+
+响应状态码缺失常见错误码（如 400, 404）
+
+请求体中字段类型与常见业务规范不符（例如 ID 用字符串但通常为整数）
+
+Info：
+
+文档版本过旧（info.version 与代码库最近提交标签不一致）
+
+示例值缺失
+
+实现提示：使用 openapi_core 库解析，遍历 paths 下的每个 method。
+
+4.3 Implementation Agent
+输入：源代码目录，框架类型（自动检测：detect_framework 函数）
+输出：List[Finding] + 完整的 Endpoint 列表
+
+分析规则：
+
+Critical：
+
+路由路径使用了不安全的 HTTP 方法（如 DELETE 未做权限校验）→ 此条可选，但核心是：实现与契约的差异（与冲突仲裁联动）
+
+实现中硬编码返回状态码但不符合 REST 规范（例如创建返回 200 而非 201）
+
+Warning：
+
+路径参数命名与常见模式不一致（例如 {user_id} vs {id}，增加混淆）
+
+缺少请求体验证装饰器（如 FastAPI 的 @validator）
+
+Info：
+
+路由处理函数过长（>30行）提示可维护性（虽非一致性核心，可作为辅助）
+
+技术方案：对 Python 项目使用 ast 遍历函数定义，识别装饰器（@app.get、@router.post）。对于 Java Spring 需要额外适配器，首版可限定 Python 框架。
+
+4.4 Test Agent
+输入：测试目录，实现 Agent 提供的 Endpoint 列表
+输出：List[Finding] + 每个端点的断言覆盖位图
+
+分析规则：
+
+Critical：
+
+端点完全无任何测试覆盖（无函数引用该 URL+method）
+
+测试断言状态码错误（与契约或实现实际返回冲突）
+
+Warning：
+
+仅覆盖成功路径，未断言错误码（如 400 参数错误）
+
+使用 assert response.status == 200 但未检查响应体结构
+
+Info：
+
+测试使用了硬编码数据（耦合外部环境）
+
+覆盖率低于 80% 但不属于 Critical
+
+实现方法：扫描测试文件，正则匹配常见的 client.get("/users/1") 或 self.client.post 模式，提取端点和断言内容。同时可集成 pytest-cov 数据（如果存在 .coverage 文件）。
+
+4.5 Conflict Resolver（核心差异化模块）
+输入：一个 Conflict 对象（包含三个来源的 Finding 列表）
+输出：仲裁后的 Finding（若达成一致），或新的综合建议
+
+推理机制（链式推理，利用 LLM）：
+
+冲突分类：
+
+类型 A：文档要求字段 email 必填，实现未校验 → 测试无相关断言
+
+类型 B：文档声称返回 201，代码返回 200，测试断言 200
+
+类型 C：三者在同一属性上给出三个不同要求（文档 string，代码 integer，测试 boolean）
+
+链式提示词结构（示例）：
+
+text
+Round 1: 识别冲突本质 – 是安全相关、业务逻辑相关还是文档老化？
+Round 2: 评估影响范围 – 变更文档代价 vs 变更代码代价 vs 补测试代价
+Round 3: 权衡短期与长期 – 是否引入技术债务？是否破坏下游？
+Round 4: 输出最终裁决 – 具体修改建议 + 推理解释。
+输出格式：{final_action: "PREFER_IMPL", reasoning: [...], suggestion: "修改文档状态码为200，并增加201场景的测试"}
+
+降级策略：若无 LLM API，使用硬编码优先级：实现 ≥ 测试 > 契约（因为代码实际行为是真理，测试是对实现的一种验证，文档容易过时）。但会记录降级警告。
+
+4.6 Report Generator
+输入：裁决后的 Findings 全集，ConsistencyMatrix 列表
+输出：audit_report.html
+
+内容结构：
+
+摘要仪表板：总端点数，完整一致的端点占比，Critical 数量分布
+
+严重等级分层卡片（Critical / Warning / Info）
+
+端点-问题映射表（可搜索、排序）
+
+冲突仲裁日志：展示每个冲突的三方原始观点 + LLM 推理链
+
+改进路线图（按优先级排序的任务列表，带预估修复成本标签）
+
+导出一键修复脚本占位符（如“生成补丁文档的 yaml 差异”）
+
+视觉风格：深色/浅色切换，使用 Chart.js 绘制雷达图（展示各维度一致性得分）。
+
+5. CLI 接口
+text
+api-harmony audit --path /path/to/service --framework auto [--openapi ./docs/openapi.yaml] [--output report.html] [--api-key $ANTHROPIC_API_KEY]
+可选参数：
+
+--severity-threshold：最小展示严重级别（默认 Warning）
+
+--parallel-workers：子 Agent 并发数（默认 3）
+
+--no-llm：禁用 LLM 仲裁，使用降级优先级
+
+6. 非功能性需求
+扩展性：支持新框架只需实现 FrameworkAdapter 接口（提供一个返回 Endpoint 列表和 Finding 的函数）。
+
+性能：对于 500 个端点的服务，总内存占用 ≤ 1GB；使用 asyncio+ProcessPool 混合模式。
+
+错误处理：单个 Agent 崩溃不影响其他 Agent，Orchestrator 收集部分结果并在报告中标注“部分分析失败”。
+
+7. 交付物清单（给 Claude Code 的指令）
+请实现一个符合上述文档的 Python 软件包，包含以下文件结构：
+
+text
+api_harmony/
+├── __init__.py
+├── cli.py                     # 命令行入口
+├── orchestrator.py
+├── agents/
+│   ├── __init__.py
+│   ├── contract_agent.py
+│   ├── implementation_agent.py
+│   ├── test_agent.py
+│   └── base_agent.py
+├── resolver/
+│   ├── conflict_resolver.py
+│   └── prompt_templates.py
+├── models.py                  # dataclass 定义
+├── report_generator.py
+├── utils/
+│   ├── file_discovery.py
+│   ├── framework_detector.py
+│   └── llm_client.py
+├── adapters/                  # 框架适配器
+│   ├── fastapi.py
+│   ├── flask.py
+│   └── spring.py
+└── tests/                     # 单元测试
